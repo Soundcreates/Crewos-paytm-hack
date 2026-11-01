@@ -4,10 +4,25 @@ export class ApiError extends Error {
   constructor(message,status,code,requestId){super(message);this.name='ApiError';this.status=status;this.code=code;this.requestId=requestId;}
 }
 const announceOperation=detail=>window.dispatchEvent(new CustomEvent('crewos:operation',{detail}));
+// Keep diagnostics useful without logging request bodies, query strings or resource IDs.
+async function tracedFetch(path, config) {
+  const category = /^\/api\/([a-z0-9-]+)/i.exec(String(path))?.[1] || 'other';
+  const method = String(config.method || 'GET').toUpperCase();
+  const started = performance.now();
+  console.debug('[CrewOS API] request', { category, method });
+  try {
+    const response = await fetch(path, config);
+    console.debug('[CrewOS API] response', { category, method, status: response.status, durationMs: Math.round(performance.now() - started), requestId: response.headers.get('x-request-id') });
+    return response;
+  } catch (error) {
+    console.warn('[CrewOS API] network failure', { category, method, durationMs: Math.round(performance.now() - started), aborted: error?.name === 'AbortError' });
+    throw error;
+  }
+}
 export async function api(path, options = {}) {
   const background = options.method === 'POST' && (/^\/api\/(documents|simulations\/[^/]+\/run|meetings\/[^/]+\/(prepare|discuss|run)|employees\/[^/]+\/probation)$/.test(path));
   const config = { credentials: 'same-origin', ...options, headers: { ...(background ? {prefer:'respond-async'} : {}), ...(options.body && !(options.body instanceof FormData) ? { 'content-type': 'application/json' } : {}), ...(options.headers || {}) } };
-  const response = await fetch(path, config);
+  const response = await tracedFetch(path, config);
   const contentType = response.headers.get('content-type') || '';
   const data = response.status === 204 ? null : contentType.toLowerCase().includes('json') ? await response.json().catch(() => null) : null;
   if (!response.ok) throw new ApiError(data?.message || 'The request could not be completed.',response.status,data?.code,response.headers.get('x-request-id'));
@@ -28,7 +43,7 @@ export async function api(path, options = {}) {
 }
 
 export async function neonAuth(path, { method = 'POST', body } = {}) {
-  const response = await fetch('/api/auth/neon/' + path, {
+  const response = await tracedFetch('/api/auth/neon/' + path, {
     method,
     credentials: 'same-origin',
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
