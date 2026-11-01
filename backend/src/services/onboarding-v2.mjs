@@ -7,6 +7,80 @@ const setPath = (root, path, value) => { const [section, key] = path.split('.');
 export const blankProfile = (orgId) => ({orgId,version:0,business:{targetAudiences:[],locales:[],goals:[]},brand:{},products:[],policy:{},integrationsRequested:[],missingFields:['business.name','business.description','business.targetAudiences','products'],evidenceRefs:[]});
 const missing = (profile) => [!profile.business.name && 'business.name',!profile.business.description && 'business.description',!profile.business.targetAudiences?.length && 'business.targetAudiences',!profile.products.length && 'products'].filter(Boolean);
 
+function defaultTraceLogger(record) {
+  if (['false', '0', 'off'].includes(String(process.env.REQUEST_TRACE || '').toLowerCase())) return;
+  console.log(JSON.stringify({ timestamp: new Date().toISOString(), level: 'debug', ...record }));
+}
+
+function safeLog(logger, record) {
+  try {
+    const result = logger(record);
+    result?.catch?.(() => {});
+  } catch { /* Diagnostics must not change onboarding or provisioning behavior. */ }
+}
+
+function safeErrorFields(error) {
+  const fields = {
+    errorType: typeof error?.name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(error.name) ? error.name : 'Error',
+  };
+  if (Number.isInteger(error?.status)) fields.httpStatus = error.status;
+  else if (Number.isInteger(error?.httpStatus)) fields.httpStatus = error.httpStatus;
+  if (typeof error?.code === 'string' && /^[a-z0-9_-]{1,64}$/i.test(error.code) && !/^[a-f0-9]{32,}$/i.test(error.code)) fields.errorCode = error.code;
+  return fields;
+}
+
+function safeId(value) { return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(value) ? value : undefined; }
+
+function withLogSpan(logger, event, fields, operation, summarize = () => ({})) {
+  const startedAt = Date.now();
+  safeLog(logger, { event: `${event}.started`, ...fields });
+  let outcome;
+  try { outcome = operation(); }
+  catch (error) {
+    safeLog(logger, { event: `${event}.failed`, ...fields, durationMs: Date.now() - startedAt, ...safeErrorFields(error) });
+    return Promise.reject(error);
+  }
+  return Promise.resolve(outcome).then(result => {
+    safeLog(logger, { event: `${event}.completed`, ...fields, durationMs: Date.now() - startedAt, ...summarize(result) });
+    return result;
+  }, error => {
+    safeLog(logger, { event: `${event}.failed`, ...fields, durationMs: Date.now() - startedAt, ...safeErrorFields(error) });
+    throw error;
+  });
+}
+
+function serviceLogFields(method, args) {
+  const input = args[0] && typeof args[0] === 'object' ? args[0] : null;
+  const orgId = input?.orgId ?? args[0];
+  const sessionId = input?.sessionId ?? (method === 'start' ? undefined : args[1]);
+  const fields = { orgId: safeId(orgId), sessionId: safeId(sessionId) };
+  if (method === 'turn') {
+    fields.preview = input.preview === true;
+    fields.inputChars = typeof input.text === 'string' ? input.text.length : 0;
+    fields.documentCount = Array.isArray(input.documentIds) ? input.documentIds.length : 0;
+    fields.confirmedClaimCount = Array.isArray(input.confirmedClaimIds) ? input.confirmedClaimIds.length : 0;
+    fields.suppliedClaimCount = Array.isArray(input.claims) ? input.claims.length : undefined;
+    fields.expectedProfileVersion = Number.isInteger(input.expectedProfileVersion) ? input.expectedProfileVersion : undefined;
+    fields.source = typeof input.clientTurnId === 'string' && input.clientTurnId.startsWith('sarvam_') ? 'sarvam_voice' : 'client';
+  } else if (method === 'reviewBlueprint') {
+    fields.blueprintVersion = Number.isInteger(args[2]) ? args[2] : undefined;
+    fields.approved = typeof args[3] === 'boolean' ? args[3] : undefined;
+  }
+  return fields;
+}
+
+function serviceLogSummary(method, result) {
+  const states = ['collecting', 'validating', 'blueprint_review', 'manager_approved', 'manager_rejected', 'proposed', 'proposal_only'];
+  const state = states.includes(result?.state) ? result.state : undefined;
+  if (method === 'start') return { sessionFound: Boolean(result), state };
+  if (method === 'get') return { sessionFound: Boolean(result), state, profileVersion: Number.isInteger(result?.profile?.version) ? result.profile.version : undefined, missingFieldCount: Array.isArray(result?.profile?.missingFields) ? result.profile.missingFields.length : undefined };
+  if (method === 'pendingVoiceClaims') return { claimCount: Array.isArray(result?.claims) ? result.claims.length : 0, profileVersion: result?.profileVersion };
+  if (method === 'turn') return { claimCount: Array.isArray(result?.claims) ? result.claims.length : 0, contradictionCount: Array.isArray(result?.contradictions) ? result.contradictions.length : 0, profileVersion: result?.profileVersion, state };
+  if (method === 'proposeBlueprint') return { blueprintVersion: Number.isInteger(result?.version) ? result.version : undefined, profileVersion: Number.isInteger(result?.profileVersion) ? result.profileVersion : undefined, employeeCount: Array.isArray(result?.employees) ? result.employees.length : 0, state: states.includes(result?.status) ? result.status : undefined };
+  if (method === 'reviewBlueprint') return { blueprintVersion: Number.isInteger(result?.version) ? result.version : undefined, state: states.includes(result?.status) ? result.status : state, provisioning: ['drafts_created', 'setup_required'].includes(result?.provisioning) ? result.provisioning : undefined, employeeCount: Array.isArray(result?.employees) ? result.employees.length : 0 };
+  return {};
+}
+
 /** Deterministic, injectable extraction fallback. It only proposes claims; manager confirmation is separate. */
 export function extractOnboardingClaims(text, { sourceTurnId, documentIds = [] } = {}) {
   const sourceRefs = [...documentIds.map(id => `document:${id}`), `turn:${sourceTurnId}`];
@@ -29,8 +103,8 @@ export function extractOnboardingClaims(text, { sourceTurnId, documentIds = [] }
   return { claims, contradictions: ambiguous ? [{fieldPath:'products',reason:'multiple_conflicting_prices',evidenceRefs:sourceRefs}] : [] };
 }
 
-export function createOnboardingV2Service({ repository, transaction, newId, timestamp, extractClaims = extractOnboardingClaims, provisionEmployeeDrafts = null }) {
-  return {
+export function createOnboardingV2Service({ repository, transaction, newId, timestamp, extractClaims = extractOnboardingClaims, provisionEmployeeDrafts = null, logger = defaultTraceLogger }) {
+  const operations = {
     async start(orgId) {
       const existing = await repository.findActiveOnboardingSession(orgId);
       if (existing) return existing;
@@ -146,7 +220,10 @@ export function createOnboardingV2Service({ repository, transaction, newId, time
         }
         let employees=[];
         if(approved && typeof provisionEmployeeDrafts==='function') {
-          employees=await provisionEmployeeDrafts({orgId,managerId,blueprint});
+          employees=await withLogSpan(logger, 'onboarding.employee_drafts.provision', {
+            orgId: safeId(orgId), blueprintVersion: Number.isInteger(version) ? version : undefined,
+            proposedEmployeeCount: Array.isArray(blueprint.employees) ? blueprint.employees.length : 0,
+          }, () => provisionEmployeeDrafts({orgId,managerId,blueprint}), result => ({ employeeCount: Array.isArray(result) ? result.length : 0 }));
           blueprint.provisionedEmployees=employees;
           blueprint.provisioning='drafts_created';
         } else blueprint.provisioning='setup_required';
@@ -157,6 +234,11 @@ export function createOnboardingV2Service({ repository, transaction, newId, time
       });
     },
   };
+  const service = {};
+  for (const [method, operation] of Object.entries(operations)) {
+    service[method] = (...args) => withLogSpan(logger, `onboarding.${method}`, serviceLogFields(method, args), () => operation.apply(service, args), result => serviceLogSummary(method, result));
+  }
+  return Object.freeze(service);
 }
 
 function createHashString(value) {

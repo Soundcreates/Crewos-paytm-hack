@@ -14,6 +14,60 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const idValid = value => typeof value === 'string' && ID_PATTERN.test(value);
 const fail = (HttpError, status, message, code = 'sarvam_voice_unavailable') => { throw new HttpError(status, message, code); };
 
+function defaultTraceLogger(record) {
+  if (['false', '0', 'off'].includes(String(process.env.REQUEST_TRACE || '').toLowerCase())) return;
+  console.log(JSON.stringify({ timestamp: new Date().toISOString(), level: 'debug', ...record }));
+}
+
+function safeLog(logger, record) {
+  try {
+    const result = logger(record);
+    result?.catch?.(() => {});
+  } catch { /* Diagnostics must not affect authentication or voice processing. */ }
+}
+
+function safeErrorFields(error) {
+  const fields = {
+    errorType: typeof error?.name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(error.name) ? error.name : 'Error',
+  };
+  if (Number.isInteger(error?.status)) fields.httpStatus = error.status;
+  else if (Number.isInteger(error?.httpStatus)) fields.httpStatus = error.httpStatus;
+  if (typeof error?.code === 'string' && /^[a-z0-9_-]{1,64}$/i.test(error.code) && !/^[a-f0-9]{32,}$/i.test(error.code)) fields.errorCode = error.code;
+  return fields;
+}
+
+function safeId(value) { return typeof value === 'string' && ID_PATTERN.test(value) ? value : undefined; }
+
+function sarvamRouteName(path) {
+  if (path === '/api/sarvam/v2/sessions') return 'sessions';
+  if (path === '/api/sarvam/v2/connections') return 'connections';
+  if (path === '/api/sarvam/v2/status') return 'status';
+  if (/^\/api\/sarvam\/v2\/sessions\/[^/]+\/transcript$/.test(path || '')) return 'session_transcript';
+  if (/^\/api\/sarvam\/v2\/sessions\/[^/]+$/.test(path || '')) return 'session';
+  if (/^\/api\/sarvam\/v2\/connections\/[^/]+\/credentials$/.test(path || '')) return 'connection_credentials';
+  if (/^\/api\/sarvam\/v2\/connections\/[^/]+$/.test(path || '')) return 'connection';
+  if (/^\/api\/sarvam-proxy\//.test(path || '')) return 'sdk_proxy';
+  return 'other';
+}
+
+function withLogSpan(logger, event, fields, operation, summarize = () => ({})) {
+  const startedAt = Date.now();
+  safeLog(logger, { event: `${event}.started`, ...fields });
+  let outcome;
+  try { outcome = operation(); }
+  catch (error) {
+    safeLog(logger, { event: `${event}.failed`, ...fields, durationMs: Date.now() - startedAt, ...safeErrorFields(error) });
+    return Promise.reject(error);
+  }
+  return Promise.resolve(outcome).then(result => {
+    safeLog(logger, { event: `${event}.completed`, ...fields, durationMs: Date.now() - startedAt, ...summarize(result) });
+    return result;
+  }, error => {
+    safeLog(logger, { event: `${event}.failed`, ...fields, durationMs: Date.now() - startedAt, ...safeErrorFields(error) });
+    throw error;
+  });
+}
+
 function cleanConfig(config) {
   return {
     sarvamOrgId: config.sarvamOrgId,
@@ -163,12 +217,14 @@ export function createSarvamVoiceV2Controller({
   liveCredentialResolver = credentialService,
   askChief = null,
   logger = () => {},
+  diagnosticLogger = defaultTraceLogger,
 }) {
   if (!repository || typeof requireRole !== 'function' || typeof sendJson !== 'function' || typeof newId !== 'function' || typeof timestamp !== 'function') {
     throw new Error('Sarvam V2 controller requires repository, authorization, response, ID, and clock interfaces.');
   }
 
   const fixtureEnabled = env.NODE_ENV !== 'production' && truthy(env.CREWOS_LOCAL_WEBHOOK_FIXTURES) && truthy(env.SARVAM_LOCAL_FIXTURES);
+  const emitLog = record => safeLog(logger, record);
   // Short-lived per-call capability used only by Sarvam's read-only context tool.
   // The normal browser session remains protected by its separate HttpOnly cookie.
   const callContextCapabilities = new Map();
@@ -357,7 +413,7 @@ export function createSarvamVoiceV2Controller({
         const response = await proxyTransport.get(target.toString(), { headers: { 'X-API-Key': apiKey, Accept: 'application/json' }, redirect: 'error' });
         if (!response || response.ok !== true) {
           const upstreamStatus = Number.isInteger(response?.status) && response.status >= 100 && response.status <= 599 ? response.status : null;
-          try { logger({ event: 'sarvam.proxy.upstream_failed', upstreamStatus }); } catch { /* Diagnostics must not affect URL issuance. */ }
+          emitLog({ event: 'sarvam.proxy.upstream_failed', upstreamStatus });
           fail(HttpError, 502, 'Sarvam app runtime could not issue a temporary voice URL.', 'sarvam_proxy_upstream_failed');
         }
         payload = typeof response.json === 'function' ? await response.json() : response.data;
@@ -612,21 +668,30 @@ export function createSarvamVoiceV2Controller({
   }
 
   async function storeOnboardingTranscript({ orgId, onboardingSessionId, voiceSessionId, turns, HttpError: ErrorType }) {
-    if (!onboardingSessionId) fail(ErrorType, 409, 'Voice session has no bound onboarding session.', 'voice_session_binding_invalid');
-    const state = await onboardingService.get(orgId, onboardingSessionId);
-    if (!state) fail(ErrorType, 404, 'Bound onboarding session is not available in this workspace.', 'onboarding_session_not_found');
-    const contentHash = digest(JSON.stringify({ orgId, voiceSessionId, onboardingSessionId, turns }));
-    const clientTurnId = `sarvam_${contentHash}`;
-    const result = await onboardingService.turn({
-      orgId,
-      sessionId: onboardingSessionId,
-      clientTurnId,
-      expectedProfileVersion: Number(state.profile.version),
-      text: transcriptForOnboarding(turns),
-      documentIds: [],
-      confirmedClaimIds: [],
-    });
-    return { source: 'sarvam_voice', clientTurnId, transcriptHash: contentHash, claims: result.claims || [], profileVersion: result.profileVersion ?? state.profile.version, managerConfirmationRequired: true, transcriptRolesPreserved: true };
+    const transcriptChars = turns.reduce((total, turn) => total + turn.en_text.length, 0);
+    return withLogSpan(diagnosticLogger, 'sarvam.transcript.onboarding_store', {
+      orgId: safeId(orgId),
+      voiceSessionId: safeId(voiceSessionId),
+      onboardingSessionId: safeId(onboardingSessionId),
+      turnCount: turns.length,
+      transcriptChars,
+    }, async () => {
+      if (!onboardingSessionId) fail(ErrorType, 409, 'Voice session has no bound onboarding session.', 'voice_session_binding_invalid');
+      const state = await onboardingService.get(orgId, onboardingSessionId);
+      if (!state) fail(ErrorType, 404, 'Bound onboarding session is not available in this workspace.', 'onboarding_session_not_found');
+      const contentHash = digest(JSON.stringify({ orgId, voiceSessionId, onboardingSessionId, turns }));
+      const clientTurnId = `sarvam_${contentHash}`;
+      const result = await onboardingService.turn({
+        orgId,
+        sessionId: onboardingSessionId,
+        clientTurnId,
+        expectedProfileVersion: Number(state.profile.version),
+        text: transcriptForOnboarding(turns),
+        documentIds: [],
+        confirmedClaimIds: [],
+      });
+      return { source: 'sarvam_voice', clientTurnId, transcriptHash: contentHash, claims: result.claims || [], profileVersion: result.profileVersion ?? state.profile.version, managerConfirmationRequired: true, transcriptRolesPreserved: true };
+    }, result => ({ claimCount: result?.claims?.length || 0, profileVersion: result?.profileVersion }));
   }
 
   async function handleCallback({ path, method, request, response, rawBody }) {
@@ -654,7 +719,22 @@ export function createSarvamVoiceV2Controller({
     return sendJson(response, result.duplicate ? 200 : 202, { ...result, simulated: true }, { 'cache-control': 'no-store' });
   }
 
-  return Object.freeze({ handleAuthenticated, handleToolRequest, handleCallback, readiness: () => Object.freeze({ ...capabilityStatus({ id: '' }), outboundEnabled: callbackService.readiness.outboundEnabled, callbackVerifierInjected: callbackService.readiness.callbackVerifierInjected }) });
+  return Object.freeze({
+    handleAuthenticated: input => withLogSpan(diagnosticLogger, 'sarvam.authenticated_request', {
+      orgId: safeId(input?.org?.id),
+      method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(input?.method) ? input.method : 'OTHER',
+      route: sarvamRouteName(input?.path),
+    }, () => handleAuthenticated(input), result => ({ handled: result !== false })),
+    handleToolRequest: input => withLogSpan(diagnosticLogger, 'sarvam.tool_request', {
+      tool: ({ '/api/sarvam/v2/tools/fetch-call-context': 'context', '/api/sarvam/v2/tools/fetch_call_context': 'context', '/api/sarvam/v2/tools/ask-chief': 'ask', '/api/sarvam/v2/tools/ask_chief': 'ask', '/api/sarvam/v2/tools/submit-decision': 'decision', '/api/sarvam/v2/tools/submit_decision': 'decision' })[input?.path] || 'other',
+      method: input?.method === 'POST' ? 'POST' : 'OTHER',
+    }, () => handleToolRequest(input), result => ({ handled: result !== false })),
+    handleCallback: input => withLogSpan(diagnosticLogger, 'sarvam.callback_request', {
+      route: input?.path === '/api/webhooks/sarvam/outbound' ? 'provider_outbound' : input?.path === '/api/local-fixtures/webhooks/sarvam/outbound' ? 'local_fixture_outbound' : 'other',
+      method: input?.method === 'POST' ? 'POST' : 'OTHER',
+    }, () => handleCallback(input), result => ({ handled: result !== false })),
+    readiness: () => Object.freeze({ ...capabilityStatus({ id: '' }), outboundEnabled: callbackService.readiness.outboundEnabled, callbackVerifierInjected: callbackService.readiness.callbackVerifierInjected }),
+  });
 }
 
 function defaultParseCookie(header, cookieName) {
