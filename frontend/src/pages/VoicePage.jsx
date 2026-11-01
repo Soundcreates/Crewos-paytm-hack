@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api.js';
 import { hasUserVoiceTranscript, isSavedOnboardingTranscript, resolveVoiceHandoff } from '../lib/demo-store.js';
+import { createVoiceDiagnostics } from '../lib/voice-diagnostics.js';
 import { Badge, Button, Field } from '../components/ui.jsx';
 
 const emptyConfig = {
@@ -44,6 +45,11 @@ export function VoicePage({ data, user, actions, callContext = null }) {
   const consentRef = useRef(false);
   const connectedRef = useRef(false);
   const autoProvisionAttemptedRef = useRef(false);
+  const diagnosticsRef = useRef(null);
+  const sdkStateRef = useRef(null);
+  const transcriptCallbackCountRef = useRef(0);
+  if (!diagnosticsRef.current) diagnosticsRef.current = createVoiceDiagnostics();
+  const diagnostic = (eventType, details) => diagnosticsRef.current?.(eventType, details);
 
   const activeConnections = connections.filter(connected);
   const onboarding = data.onboarding;
@@ -63,16 +69,19 @@ export function VoicePage({ data, user, actions, callContext = null }) {
   useEffect(() => {
     if (!canUseServerApp || activeConnections.length || autoProvisionAttemptedRef.current) return;
     autoProvisionAttemptedRef.current = true;
+    diagnostic('server_app_connection_started', { environment: serverAppConfig.environment, connectionCount: activeConnections.length });
     setNotice('Connecting the Sarvam app configured on the backend…');
     api('/api/sarvam/v2/connections', {
       method: 'POST',
       body: JSON.stringify({ environment: serverAppConfig.environment }),
     }).then(async result => {
       if (!mountedRef.current) return;
+      diagnostic('server_app_connection_completed', { environment: serverAppConfig.environment, connectionCreated: Boolean(result.connection?.id) });
       setNotice('Sarvam is connected. Chief is ready for your voice interview.');
       await reloadConnections();
       if (result.connection?.id) setSelectedConnection(result.connection.id);
     }).catch(failure => {
+      diagnostic('server_app_connection_failed', { environment: serverAppConfig.environment, error: failure });
       if (mountedRef.current) setSetupError(failure.message || 'Could not connect the configured Sarvam app.');
     });
   }, [canUseServerApp, activeConnections.length, serverAppConfig.environment]);
@@ -85,7 +94,7 @@ export function VoicePage({ data, user, actions, callContext = null }) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      void finishSession(true);
+      void finishSession(true, { reason: 'unmount' });
     };
     // The component owns a single voice session for its lifetime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -163,19 +172,57 @@ export function VoicePage({ data, user, actions, callContext = null }) {
 
   function recordTurn(role, content) {
     const text = String(content || '').trim();
-    if (!text || turnsRef.current.length >= 100) return;
+    const callbackCount = ++transcriptCallbackCountRef.current;
+    if (!text || turnsRef.current.length >= 100) {
+      diagnostic('transcript_callback_ignored', {
+        role,
+        callbackCount,
+        turnCount: turnsRef.current.length,
+        accepted: false,
+        reason: !text ? 'empty_callback' : 'turn_limit',
+      });
+      return;
+    }
     const entry = { role, en_text: text };
     const next = [...turnsRef.current, entry];
     turnsRef.current = next;
+    diagnostic('transcript_callback_received', {
+      role,
+      callbackCount,
+      turnCount: next.length,
+      userTurnCount: next.filter(turn => turn.role === 'user').length,
+      agentTurnCount: next.filter(turn => turn.role === 'agent').length,
+      accepted: true,
+    });
     if (mountedRef.current) setTurns(next);
   }
 
-  async function finishSession(stopAgent, { handoff = false } = {}) {
-    if (finalizeRef.current) return finalizeRef.current;
+  async function finishSession(stopAgent, { handoff = false, reason = 'sdk_end' } = {}) {
+    if (finalizeRef.current) {
+      diagnostic('finalization_deduplicated', { reason: 'already_finalizing', handoff, stopRequested: stopAgent });
+      return finalizeRef.current;
+    }
     const sessionId = voiceSessionRef.current;
     const agent = agentRef.current;
-    if (!sessionId && !agent) return;
+    if (!sessionId && !agent) {
+      diagnostic('finalization_skipped', { reason: 'no_session_or_agent', handoff, stopRequested: stopAgent });
+      return;
+    }
     const wasConnected = connectedRef.current;
+    const initialTranscript = turnsRef.current;
+    const finalizationStartedAt = performance.now();
+    diagnostic('finalization_started', {
+      reason,
+      handoff,
+      stopRequested: stopAgent,
+      hasSession: Boolean(sessionId),
+      hasAgent: Boolean(agent),
+      connected: wasConnected,
+      consent: consentRef.current,
+      turnCount: initialTranscript.length,
+      userTurnCount: initialTranscript.filter(turn => turn.role === 'user').length,
+      agentTurnCount: initialTranscript.filter(turn => turn.role === 'agent').length,
+    });
     const work = (async () => {
       let finalError = '';
       let decisionProposals = [];
@@ -183,32 +230,79 @@ export function VoicePage({ data, user, actions, callContext = null }) {
       agentRef.current = null;
       if (stopAgent && agent) {
         stopCallbackRef.current = true;
-        try { await agent.stop(); } catch { finalError = 'The audio connection did not close cleanly.'; }
+        const stopStartedAt = performance.now();
+        try {
+          await agent.stop();
+          diagnostic('agent_stop_completed', { reason, connected: wasConnected, phase: 'stop_agent', durationMs: performance.now() - stopStartedAt });
+        } catch (failure) {
+          diagnostic('agent_stop_failed', { reason, connected: wasConnected, phase: 'stop_agent', durationMs: performance.now() - stopStartedAt, error: failure });
+          finalError = 'The audio connection did not close cleanly.';
+        }
         finally { stopCallbackRef.current = false; }
       }
       if (sessionId) {
         if (callContext) {
-          try { decisionProposals = (await api(`/api/sarvam/v2/sessions/${encodeURIComponent(sessionId)}`)).decisionProposals || []; }
-          catch { finalError = finalError || 'Could not retrieve the voice decision proposal.'; }
+          const proposalsStartedAt = performance.now();
+          try {
+            decisionProposals = (await api(`/api/sarvam/v2/sessions/${encodeURIComponent(sessionId)}`)).decisionProposals || [];
+            diagnostic('decision_proposals_fetched', { proposalCount: decisionProposals.length, phase: 'fetch_decision_proposals', durationMs: performance.now() - proposalsStartedAt });
+          } catch (failure) {
+            diagnostic('decision_proposals_fetch_failed', { phase: 'fetch_decision_proposals', durationMs: performance.now() - proposalsStartedAt, error: failure });
+            finalError = finalError || 'Could not retrieve the voice decision proposal.';
+          }
         }
-        try { await api(`/api/sarvam/v2/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }); }
-        catch (failure) { finalError = finalError || `Could not end the authenticated voice session: ${failure.message}`; }
+        const deleteStartedAt = performance.now();
+        try {
+          await api(`/api/sarvam/v2/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+          diagnostic('session_delete_completed', { sessionIdPresent: true, phase: 'delete_session', durationMs: performance.now() - deleteStartedAt });
+        } catch (failure) {
+          diagnostic('session_delete_failed', { sessionIdPresent: true, phase: 'delete_session', durationMs: performance.now() - deleteStartedAt, error: failure });
+          finalError = finalError || `Could not end the authenticated voice session: ${failure.message}`;
+        }
       }
       const transcript = turnsRef.current;
+      let transcriptStartedAt;
       try {
         if (sessionId && consentRef.current && hasUserVoiceTranscript(transcript)) {
+          transcriptStartedAt = performance.now();
+          diagnostic('transcript_submission_started', {
+            turnCount: transcript.length,
+            userTurnCount: transcript.filter(turn => turn.role === 'user').length,
+            agentTurnCount: transcript.filter(turn => turn.role === 'agent').length,
+            consent: true,
+            phase: 'submit_transcript',
+          });
           const result = await api(`/api/sarvam/v2/sessions/${encodeURIComponent(sessionId)}/transcript`, { method: 'POST', body: JSON.stringify({ turns: transcript }) });
           if (!isSavedOnboardingTranscript(result)) throw new Error('Onboarding did not return a saved transcript review record.');
           transcriptReview = result;
+          diagnostic('transcript_submission_completed', { turnCount: transcript.length, hasTranscriptReview: true, transcriptSaved: true, phase: 'submit_transcript', durationMs: performance.now() - transcriptStartedAt });
           if (mountedRef.current && !callContext) setNotice('Transcript is ready for review in Chief onboarding.');
-        } else if (handoff && wasConnected) {
+        } else {
+          const skipReason = !sessionId ? 'no_session_id' : !consentRef.current ? 'no_consent' : 'no_user_transcript';
+          diagnostic('transcript_submission_skipped', {
+            reason: skipReason,
+            turnCount: transcript.length,
+            userTurnCount: transcript.filter(turn => turn.role === 'user').length,
+            consent: consentRef.current,
+            hasSession: Boolean(sessionId),
+          });
+        }
+        if (!(sessionId && consentRef.current && hasUserVoiceTranscript(transcript)) && handoff && wasConnected) {
           finalError = !sessionId
             ? 'The authenticated voice session is unavailable, so the transcript could not be sent for onboarding review.'
             : !consentRef.current
               ? 'The call ended without transcript consent, so no onboarding review was created.'
               : 'The call ended without a transcript from you, so no onboarding review was created.';
         }
-      } catch (failure) { finalError = finalError || `Session ended, but the transcript could not be sent: ${failure.message}`; }
+      } catch (failure) {
+        diagnostic('transcript_submission_failed', {
+          turnCount: transcript.length,
+          phase: 'submit_transcript',
+          durationMs: transcriptStartedAt === undefined ? undefined : performance.now() - transcriptStartedAt,
+          error: failure,
+        });
+        finalError = finalError || `Session ended, but the transcript could not be sent: ${failure.message}`;
+      }
       finally {
         const next = resolveVoiceHandoff({
           handoff,
@@ -219,8 +313,28 @@ export function VoicePage({ data, user, actions, callContext = null }) {
           onboardingSessionId: onboarding?.id,
           voiceSessionId: sessionId,
         });
+        const handoffReason = !handoff ? 'not_handoff_requested'
+          : !wasConnected ? 'not_connected'
+            : callContext ? 'escalation_return'
+              : next ? 'saved_transcript_review'
+                : !hasUserVoiceTranscript(transcript) ? 'no_user_transcript'
+                  : !transcriptReview ? 'missing_transcript_review'
+                    : !onboarding?.id ? 'missing_onboarding_session'
+                      : !sessionId ? 'missing_voice_session' : 'missing_onboarding_requirements';
+        diagnostic('onboarding_handoff_resolved', {
+          action: next?.action || 'none',
+          reason: handoffReason,
+          connected: wasConnected,
+          handoff,
+          hasSession: Boolean(sessionId),
+          hasOnboardingSession: Boolean(onboarding?.id),
+          hasUserTranscript: hasUserVoiceTranscript(transcript),
+          hasTranscriptReview: Boolean(transcriptReview),
+        });
         voiceSessionRef.current = null;
         turnsRef.current = [];
+        transcriptCallbackCountRef.current = 0;
+        sdkStateRef.current = null;
         consentRef.current = false;
         connectedRef.current = false;
         if (mountedRef.current) {
@@ -228,6 +342,15 @@ export function VoicePage({ data, user, actions, callContext = null }) {
           if (finalError) setError(finalError);
         }
         if (next && mountedRef.current) {
+          diagnostic('onboarding_handoff_dispatched', {
+            action: next.action,
+            connected: wasConnected,
+            handoff,
+            turnCount: transcript.length,
+            userTurnCount: transcript.filter(turn => turn.role === 'user').length,
+            agentTurnCount: transcript.filter(turn => turn.role === 'agent').length,
+            hasTranscriptReview: Boolean(transcriptReview),
+          });
           if (next.action === 'review-onboarding-transcript') {
             actions?.(next.action, { onboardingSessionId: next.onboardingSessionId, voiceSessionId: next.voiceSessionId }, {
               transcript,
@@ -238,6 +361,17 @@ export function VoicePage({ data, user, actions, callContext = null }) {
             actions?.(next.action, next.storeType, { decisionProposals, voiceSessionId: sessionId, handoffError: finalError || null });
           }
         }
+        diagnostic('finalization_completed', {
+          reason,
+          handoff,
+          connected: wasConnected,
+          hasSession: Boolean(sessionId),
+          hasTranscriptReview: Boolean(transcriptReview),
+          turnCount: transcript.length,
+          hasError: Boolean(finalError),
+          phase: 'complete',
+          durationMs: performance.now() - finalizationStartedAt,
+        });
         finalizeRef.current = null;
       }
     })();
@@ -247,16 +381,37 @@ export function VoicePage({ data, user, actions, callContext = null }) {
 
   async function startSession() {
     if (!canStart) return;
+    const startRequestedAt = performance.now();
+    let startPhase = 'create_session';
+    diagnostic('session_start_requested', {
+      callType: callContext ? 'escalation' : 'onboarding',
+      environment: selected.environment,
+      connectionCount: activeConnections.length,
+      consent,
+      hasOnboardingSession: Boolean(onboarding?.id),
+      phase: 'create_session',
+    });
     setBusy(true); setError(''); setNotice(''); setTurns([]); turnsRef.current = [];
     connectedRef.current = false;
     consentRef.current = true;
+    transcriptCallbackCountRef.current = 0;
+    sdkStateRef.current = null;
     try {
       const session = await api('/api/sarvam/v2/sessions', {
         method: 'POST',
         body: JSON.stringify({ connectionId: selected.id, onboardingSessionId: onboarding.id, transcriptConsent: true, appPurpose: callContext ? 'escalation' : 'onboarding', incident: callContext ? { store: callContext.storeName, order: callContext.orderId, item: callContext.productName, amount: callContext.amount, customerIssue: callContext.issue } : null }),
       });
       voiceSessionRef.current = session.voiceSessionId;
+      diagnostic('session_created', {
+        sessionIdPresent: Boolean(session.voiceSessionId),
+        sdkReady: Boolean(session.sdk?.baseUrl && session.sdk?.apiKey && session.app?.appId),
+        callType: callContext ? 'escalation' : 'onboarding',
+        phase: 'create_session',
+        durationMs: performance.now() - startRequestedAt,
+      });
+      startPhase = 'load_sdk';
       const { ConversationAgent, BrowserAudioInterface, InteractionType, AgentState, Role } = await import('sarvam-conv-ai-sdk/browser');
+      diagnostic('sdk_loaded', { sdkReady: true, phase: 'load_sdk', durationMs: performance.now() - startRequestedAt });
       const incident = callContext ? {
         store: String(callContext.storeName || '').slice(0, 100),
         order: String(callContext.orderId || '').slice(0, 40),
@@ -265,6 +420,7 @@ export function VoicePage({ data, user, actions, callContext = null }) {
         customerIssue: String(callContext.issue || '').slice(0, 400),
       } : null;
       const incidentContext = incident ? JSON.stringify(incident) : '';
+      startPhase = 'create_agent';
       const agent = new ConversationAgent({
         baseUrl: session.sdk.baseUrl,
         apiKey: session.sdk.apiKey,
@@ -298,22 +454,36 @@ export function VoicePage({ data, user, actions, callContext = null }) {
           if (!mountedRef.current) return;
           if ([AgentState.CONNECTED, AgentState.LISTENING, AgentState.SPEAKING].includes(state)) connectedRef.current = true;
           const labels = { [AgentState.IDLE]: 'idle', [AgentState.CONNECTING]: 'connecting', [AgentState.CONNECTED]: 'connected', [AgentState.LISTENING]: 'listening', [AgentState.SPEAKING]: 'speaking', [AgentState.ERROR]: 'error' };
+          const stateLabel = labels[state] || 'unknown';
+          if (sdkStateRef.current !== stateLabel) {
+            diagnostic('sdk_state_changed', { previousState: sdkStateRef.current || 'idle', state: stateLabel, connected: connectedRef.current });
+            sdkStateRef.current = stateLabel;
+          }
           setCallState(labels[state] || 'connecting');
           if (state === AgentState.ERROR) setError('Sarvam voice encountered an error. End this session and start a new authenticated session.');
         },
         transcriptCallback: message => recordTurn(message.role === Role.USER ? 'user' : 'agent', message.content),
-        endCallback: async () => { if (!stopCallbackRef.current) await finishSession(true, { handoff: true }); },
+        endCallback: async () => { if (!stopCallbackRef.current) await finishSession(true, { handoff: true, reason: 'sdk_end' }); },
       });
       agentRef.current = agent;
-      if (!mountedRef.current) { await finishSession(true); return; }
+      diagnostic('sdk_agent_created', { sdkReady: true, phase: 'create_agent', durationMs: performance.now() - startRequestedAt });
+      if (!mountedRef.current) { await finishSession(true, { reason: 'unmount' }); return; }
       setCallState('connecting');
+      startPhase = 'start_agent';
+      const sdkStartAt = performance.now();
+      diagnostic('sdk_start_started', { connected: connectedRef.current, phase: 'start_agent' });
       await agent.start();
+      diagnostic('sdk_start_completed', { connected: connectedRef.current, phase: 'start_agent', durationMs: performance.now() - sdkStartAt });
+      startPhase = 'wait_for_connection';
+      const connectStartedAt = performance.now();
       const connectedOk = await agent.waitForConnect(12);
+      diagnostic('sdk_connect_wait_completed', { didConnect: Boolean(connectedOk), durationMs: performance.now() - connectStartedAt });
       if (!connectedOk) throw new Error('Sarvam did not establish an audio connection. Check the app binding, microphone permission, and same-origin proxy setup.');
       connectedRef.current = true;
       if (mountedRef.current) setCallState('listening');
     } catch (failure) {
-      await finishSession(true);
+      diagnostic('session_start_failed', { error: failure, connected: connectedRef.current, hasSession: Boolean(voiceSessionRef.current), hasAgent: Boolean(agentRef.current), phase: startPhase, durationMs: performance.now() - startRequestedAt });
+      await finishSession(true, { reason: 'start_failure' });
       if (mountedRef.current) setError(failure.message || 'Could not start the Sarvam voice session. Check browser microphone access and server configuration.');
     } finally { if (mountedRef.current) setBusy(false); }
   }
@@ -405,7 +575,7 @@ export function VoicePage({ data, user, actions, callContext = null }) {
 
       {callState === 'idle' && <label className="voice-consent"><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} disabled={busy}/><span>{callContext ? 'Save this call transcript to Chief onboarding for review after we hang up.' : 'Save this conversation to Chief onboarding for review after the call.'}</span></label>}
       <div className="voice-controls">
-        {callState === 'idle' ? <Button kind="btn-primary" className="voice-main-button" onClick={startSession} disabled={!canStart}>{busy ? 'Connecting…' : callContext ? 'Answer Chief’s call' : 'Start conversation'}</Button> : <Button kind="btn-primary" className="voice-main-button" onClick={() => finishSession(true, { handoff: true })} disabled={busy}>End conversation</Button>}
+        {callState === 'idle' ? <Button kind="btn-primary" className="voice-main-button" onClick={startSession} disabled={!canStart}>{busy ? 'Connecting…' : callContext ? 'Answer Chief’s call' : 'Start conversation'}</Button> : <Button kind="btn-primary" className="voice-main-button" onClick={() => finishSession(true, { handoff: true, reason: 'user_end' })} disabled={busy}>End conversation</Button>}
         {!callContext && callState === 'idle' && <Button kind="btn-secondary" onClick={() => actions?.('navigate', 'chief')} disabled={busy}>Back to onboarding</Button>}
       </div>
       <p className="voice-status-line">{selected ? `Voice ready · ${selected.config?.appId || 'Sarvam app'}` : ''}{onboarding?.state ? `${selected ? ' · ' : ''}Chief onboarding ${onboarding.state}` : ''}</p>
