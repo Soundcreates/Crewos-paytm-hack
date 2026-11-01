@@ -266,7 +266,7 @@ export function createSarvamVoiceRepository({ all, get, run, transaction, newId,
     async findVoiceCallbackTranscript(orgId, voiceSessionId, callbackId, at) {
       const row = await get(`SELECT transcript_json FROM sarvam_voice_callbacks WHERE org_id=? AND session_id=? AND callback_id=?
         AND transcript_consent_applied=1 AND transcript_retention_until>?`, orgId, voiceSessionId, callbackId, at);
-      return row ? parseJson(row.transcript_json, null) : null;
+      return row?.transcript_json ? parseJson(row.transcript_json, null) : null;
     },
     async purgeExpiredVoiceTranscripts(at, orgId = null) {
       if (orgId) {
