@@ -16,7 +16,7 @@ export const TOOL_OPTIONS = [
 export const routeFromHash = (hash, pilotMode = false) => {
   const route = String(hash || '').replace(/^#\/?/, '').split('?')[0] || 'overview';
   const visibleRoutes = navigationGroupsForMode(pilotMode).flatMap(([, items]) => items.map(([key]) => key));
-  return visibleRoutes.includes(route) ? route : 'voice';
+  return visibleRoutes.includes(route) || route === 'chief' ? route : 'voice';
 };
 export const routeNow = (pilotMode = false) => routeFromHash(location.hash, pilotMode);
 let unsavedChanges=false;
