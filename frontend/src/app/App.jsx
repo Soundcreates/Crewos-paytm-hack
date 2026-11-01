@@ -117,7 +117,7 @@ export function App() {
   const act = useCallback(async (action, id, extra) => {
     try {
       if (pilotMode && ['new-schedule','edit-schedule','pause-schedule','resume-schedule','delete-schedule'].includes(action)) return notify('Recurring schedules are unavailable in pilot mode.', true);
-      if (action === 'review-onboarding-transcript') return go('chief');
+      if (action === 'review-onboarding-transcript') { setCompletedVoiceSessionId(id?.voiceSessionId || null); return go('chief'); }
       if (action === 'complete-demo-interview') { setSimulationStoreType(Object.hasOwn(DEMO_STORES, id) ? id : 'clothing'); setCompletedVoiceSessionId(extra?.voiceSessionId || null); setChiefCallContext(null); setSimulationReturnState(null); interviewCompleteRef.current=true; return go('simulation'); }
       if (action === 'start-chief-call') { const context=id&&typeof id==='object'?id:{}; setCompletedVoiceSessionId(context.voiceSessionId || null); setSimulationStoreType(Object.hasOwn(DEMO_STORES, context.storeType) ? context.storeType : 'clothing'); setChiefCallContext(context); setSimulationReturnState(context.returnState||null); return go('voice', {newInterview:false}); }
       if (action === 'return-chief-call') { const storeType=Object.hasOwn(DEMO_STORES,id)?id:'clothing'; const proposal=Array.isArray(extra?.decisionProposals)?extra.decisionProposals.at(-1):null; setSimulationStoreType(storeType); setChiefCallContext(null); setSimulationReturnState(current=>current?{...current,teamStatus:'Chief reviewed the escalation with you',teamNotes:[...(current.teamNotes||[]),proposal?`Voice decision proposal: ${proposal.decision}${proposal.notes ? ` — ${proposal.notes}` : ''}. No action was executed.`:'Chief discussed the issue with you by voice. The payment remains unchanged.'],incident:'Chief reviewed this issue with you in CrewOS. No payment was changed.'}:current); interviewCompleteRef.current=true; return go('simulation'); }
@@ -262,7 +262,7 @@ export function App() {
     if (route === 'overview') page = <Overview data={data} session={session} actions={act} refresh={refresh}/>;
     else if (route === 'employees') page = <EmployeesPage employees={data} session={session} actions={act}/>;
     else if (route === 'setup') page = isManager(session)?<SetupPage data={data} session={session} actions={act}/>:<Empty title="Manager access required">A manager can complete workspace setup.</Empty>;
-    else if (route === 'chief') page = isManager(session)?<ChiefPage data={data} actions={act} refresh={refresh}/>:<Empty title="Manager access required">A workspace manager can work with Chief.</Empty>;
+    else if (route === 'chief') page = isManager(session)?<ChiefPage data={data} actions={act} refresh={refresh} voiceSessionId={completedVoiceSessionId}/>:<Empty title="Manager access required">A workspace manager can work with Chief.</Empty>;
     else if (route === 'hire' || route.endsWith('/edit')) page = isManager(session)?<EmployeeEditor key={route} data={{...data,...(route==='hire'?chiefPrefill||{}:{})}} actions={act} notify={notify} onSaved={id=>{setChiefPrefill(null);go('employee/'+id);refresh();}}/>:<Empty title="Manager access required">Ask a workspace manager to edit employee roles.</Empty>;
     else if (route.startsWith('employee/')) page = <EmployeeDetail employee={data} session={session} actions={act}/>;
     else if (route === 'tasks') page = <TasksPage data={data} session={session} actions={act} initialTaskId={taskToOpen} onInitialTaskOpened={consumeTaskToOpen} onWorkflowUpdate={syncWorkflowSnapshot}/>;

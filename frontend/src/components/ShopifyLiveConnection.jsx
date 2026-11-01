@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api.js';
 import { Button } from './ui.jsx';
 
-export default function ShopifyLiveConnection({ voiceSessionId = null, storeName = '', category = 'clothing' }) {
+export default function ShopifyLiveConnection({ voiceSessionId = null, storeName = '', category = 'clothing', autoCreate = false }) {
   const [domain, setDomain] = useState('');
   const [connections, setConnections] = useState([]);
   const [products, setProducts] = useState([]);
@@ -13,7 +13,7 @@ export default function ShopifyLiveConnection({ voiceSessionId = null, storeName
   const [devStore, setDevStore] = useState(null);
   const [devTheme, setDevTheme] = useState(null);
   const [devName, setDevName] = useState(storeName);
-  const [autoStarting, setAutoStarting] = useState(Boolean(voiceSessionId));
+  const [autoStarting, setAutoStarting] = useState(Boolean(voiceSessionId && autoCreate));
   const themeStarted = useRef(false);
   const storeStarted = useRef(false);
   const refresh = useCallback(async () => {
@@ -32,7 +32,7 @@ export default function ShopifyLiveConnection({ voiceSessionId = null, storeName
     } catch (failure) { setError(failure.message); throw failure; }
   }, [voiceSessionId]);
   useEffect(() => {
-    if (!voiceSessionId || !storeName.trim() || storeStarted.current) return;
+    if (!autoCreate || !voiceSessionId || !storeName.trim() || storeStarted.current) return;
     storeStarted.current = true;
     void (async () => {
       try {
@@ -45,7 +45,8 @@ export default function ShopifyLiveConnection({ voiceSessionId = null, storeName
       } catch (failure) { setError(failure.message); }
       finally { setAutoStarting(false); }
     })();
-  }, [voiceSessionId, storeName, refreshDevStore]);
+  }, [voiceSessionId, storeName, refreshDevStore, autoCreate]);
+  useEffect(() => { if (voiceSessionId && !autoCreate) void refreshDevStore().catch(() => {}); }, [voiceSessionId, autoCreate, refreshDevStore]);
   useEffect(() => {
     if (devStore?.status !== 'creating') return undefined;
     const timer = window.setInterval(() => { void refreshDevStore().catch(() => {}); }, 3000);
@@ -120,7 +121,7 @@ export default function ShopifyLiveConnection({ voiceSessionId = null, storeName
     {voiceSessionId && <section>
       <p className="field-hint">Create a separate Shopify development store for this interview.</p>
       {!devStore && autoStarting && <p role="status">Starting your development store setup…</p>}
-      {!devStore && !autoStarting && <><label>Store name <input value={devName} onChange={event => setDevName(event.target.value)} maxLength={80} /></label>{' '}<Button type="button" disabled={busy || !devName.trim()} onClick={createDevStore}>Retry store setup</Button></>}
+      {!devStore && !autoStarting && <><label>Store name <input value={devName} onChange={event => setDevName(event.target.value)} maxLength={80} /></label>{' '}<Button type="button" disabled={busy || !devName.trim()} onClick={createDevStore}>Create development store</Button></>}
       {devStore?.status === 'creating' && <p role="status">Shopify is creating the development store…</p>}
       {devStore?.status === 'ready' && <p role="status">Development store created: <a href={devStore.storeUrl} target="_blank" rel="noreferrer">{devStore.storeDomain}</a>. Connect the app below to view its catalog.</p>}
       {devStore?.status === 'ready' && devTheme?.status === 'creating' && <p role="status">Preparing your storefront preview…</p>}
