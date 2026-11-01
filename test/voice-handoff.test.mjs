@@ -2,16 +2,55 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEMO_STORES, inferDemoStoreType, resolveVoiceHandoff } from '../frontend/src/lib/demo-store.js';
 
-test('a finished connected interview advances even when transcript callbacks are missing', () => {
-  assert.deepEqual(resolveVoiceHandoff({ handoff: true, connected: true, transcript: [] }), {
-    action: 'complete-demo-interview', storeType: 'clothing',
+const transcriptReview = {
+  source: 'sarvam_voice',
+  clientTurnId: 'sarvam_hash',
+  transcriptHash: 'hash',
+  claims: [{ id: 'claim-1', confirmed: false }],
+  managerConfirmationRequired: true,
+  transcriptRolesPreserved: true,
+};
+
+test('a connected interview hands its saved transcript to onboarding review', () => {
+  assert.deepEqual(resolveVoiceHandoff({
+    handoff: true,
+    connected: true,
+    onboardingSessionId: 'onboard-1',
+    voiceSessionId: 'voice-1',
+    transcript: [{ role: 'user', en_text: 'Our business sells shoes.' }],
+    transcriptReview,
+  }), {
+    action: 'review-onboarding-transcript',
+    onboardingSessionId: 'onboard-1',
+    voiceSessionId: 'voice-1',
   });
-  assert.deepEqual(resolveVoiceHandoff({ handoff: true, connected: true, transcript: [{ role: 'user', en_text: 'We sell shoes.' }] }), {
-    action: 'complete-demo-interview', storeType: 'footwear',
-  });
+
+  assert.equal(resolveVoiceHandoff({
+    handoff: true,
+    connected: true,
+    onboardingSessionId: 'onboard-1',
+    voiceSessionId: 'voice-1',
+    transcript: [{ role: 'user', en_text: 'Our business sells shoes.' }],
+  }), null, 'handoff requires the backend to confirm the transcript is saved');
+  assert.equal(resolveVoiceHandoff({
+    handoff: true,
+    connected: true,
+    onboardingSessionId: 'onboard-1',
+    voiceSessionId: 'voice-1',
+    transcript: [],
+    transcriptReview,
+  }), null, 'handoff requires a user transcript');
+  assert.equal(resolveVoiceHandoff({
+    handoff: true,
+    connected: true,
+    onboardingSessionId: 'onboard-1',
+    voiceSessionId: 'voice-1',
+    transcript: [{ role: 'user', en_text: 'Our business sells shoes.' }],
+    transcriptReview: { ...transcriptReview, managerConfirmationRequired: false },
+  }), null, 'handoff requires manager review to remain explicit');
 });
 
-test('interview answers select the matching catalog for all five store types', () => {
+test('interview answers still select the matching demo catalog for all five store types', () => {
   for (const [answer, type, product] of [
     ['We make running shoes and sneakers', 'footwear', 'Stride Run One'],
     ['We sell clothing and shirts', 'clothing', 'Everyday Cotton Tee'],
@@ -26,9 +65,9 @@ test('interview answers select the matching catalog for all five store types', (
   assert.equal(inferDemoStoreType([{ role: 'user', en_text: 'We used to sell belts.' }, { role: 'user', en_text: 'Now we make laptops.' }]), 'technology');
 });
 
-test('failed setup and cleanup do not advance, and an escalation returns to its store', () => {
-  assert.equal(resolveVoiceHandoff({ handoff: true, connected: false, transcript: [] }), null);
-  assert.equal(resolveVoiceHandoff({ handoff: false, connected: true, transcript: [] }), null);
+test('failed setup does not hand off, while escalation still returns to its store', () => {
+  assert.equal(resolveVoiceHandoff({ handoff: true, connected: false, transcript: [], transcriptReview }), null);
+  assert.equal(resolveVoiceHandoff({ handoff: false, connected: true, transcript: [], transcriptReview }), null);
   assert.deepEqual(resolveVoiceHandoff({ handoff: true, connected: true, callContext: { storeType: 'bags' }, transcript: [] }), {
     action: 'return-chief-call', storeType: 'bags',
   });

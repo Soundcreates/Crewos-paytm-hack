@@ -67,8 +67,22 @@ export function inferDemoStoreType(turns = []) {
   return 'clothing';
 }
 
-export function resolveVoiceHandoff({ handoff, connected, callContext, transcript }) {
+export function hasUserVoiceTranscript(transcript = []) {
+  return Array.isArray(transcript) && transcript.some(turn => turn?.role === 'user' && String(turn.en_text || turn.content || '').trim());
+}
+
+export function isSavedOnboardingTranscript(result) {
+  return Boolean(result && result.source === 'sarvam_voice' &&
+    typeof result.clientTurnId === 'string' && result.clientTurnId &&
+    typeof result.transcriptHash === 'string' && result.transcriptHash &&
+    result.managerConfirmationRequired === true &&
+    result.transcriptRolesPreserved === true &&
+    Array.isArray(result.claims));
+}
+
+export function resolveVoiceHandoff({ handoff, connected, callContext, transcript, transcriptReview, onboardingSessionId, voiceSessionId }) {
   if (!handoff || !connected) return null;
   if (callContext) return { action: 'return-chief-call', storeType: callContext.storeType };
-  return { action: 'complete-demo-interview', storeType: inferDemoStoreType(transcript) };
+  if (!hasUserVoiceTranscript(transcript) || !isSavedOnboardingTranscript(transcriptReview) || !onboardingSessionId || !voiceSessionId) return null;
+  return { action: 'review-onboarding-transcript', onboardingSessionId, voiceSessionId };
 }

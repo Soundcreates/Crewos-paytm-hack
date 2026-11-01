@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api.js';
-import { inferDemoStoreType, resolveVoiceHandoff } from '../lib/demo-store.js';
+import { hasUserVoiceTranscript, isSavedOnboardingTranscript, resolveVoiceHandoff } from '../lib/demo-store.js';
 import { Badge, Button, Field } from '../components/ui.jsx';
 
 const emptyConfig = {
@@ -175,9 +175,11 @@ export function VoicePage({ data, user, actions, callContext = null }) {
     const sessionId = voiceSessionRef.current;
     const agent = agentRef.current;
     if (!sessionId && !agent) return;
+    const wasConnected = connectedRef.current;
     const work = (async () => {
       let finalError = '';
       let decisionProposals = [];
+      let transcriptReview = null;
       agentRef.current = null;
       if (stopAgent && agent) {
         stopCallbackRef.current = true;
@@ -193,16 +195,30 @@ export function VoicePage({ data, user, actions, callContext = null }) {
         catch (failure) { finalError = finalError || `Could not end the authenticated voice session: ${failure.message}`; }
       }
       const transcript = turnsRef.current;
-      const next = resolveVoiceHandoff({ handoff, connected: connectedRef.current, callContext, transcript });
       try {
-        if (sessionId && consentRef.current && transcript.some(turn => turn.role === 'user' && turn.en_text.trim())) {
-          await api(`/api/sarvam/v2/sessions/${encodeURIComponent(sessionId)}/transcript`, { method: 'POST', body: JSON.stringify({ turns: transcript }) });
-          if (mountedRef.current) setNotice('Session ended. Transcript sent to Chief for manager review.');
-        } else if (mountedRef.current && transcript.length) {
-          setNotice('Session ended. No user transcript was saved.');
+        if (sessionId && consentRef.current && hasUserVoiceTranscript(transcript)) {
+          const result = await api(`/api/sarvam/v2/sessions/${encodeURIComponent(sessionId)}/transcript`, { method: 'POST', body: JSON.stringify({ turns: transcript }) });
+          if (!isSavedOnboardingTranscript(result)) throw new Error('Onboarding did not return a saved transcript review record.');
+          transcriptReview = result;
+          if (mountedRef.current && !callContext) setNotice('Transcript is ready for review in Chief onboarding.');
+        } else if (handoff && wasConnected) {
+          finalError = !sessionId
+            ? 'The authenticated voice session is unavailable, so the transcript could not be sent for onboarding review.'
+            : !consentRef.current
+              ? 'The call ended without transcript consent, so no onboarding review was created.'
+              : 'The call ended without a transcript from you, so no onboarding review was created.';
         }
       } catch (failure) { finalError = finalError || `Session ended, but the transcript could not be sent: ${failure.message}`; }
       finally {
+        const next = resolveVoiceHandoff({
+          handoff,
+          connected: wasConnected,
+          callContext,
+          transcript,
+          transcriptReview,
+          onboardingSessionId: onboarding?.id,
+          voiceSessionId: sessionId,
+        });
         voiceSessionRef.current = null;
         turnsRef.current = [];
         consentRef.current = false;
@@ -212,7 +228,15 @@ export function VoicePage({ data, user, actions, callContext = null }) {
           if (finalError) setError(finalError);
         }
         if (next && mountedRef.current) {
-          actions?.(next.action, next.storeType, { decisionProposals, voiceSessionId: sessionId });
+          if (next.action === 'review-onboarding-transcript') {
+            actions?.(next.action, { onboardingSessionId: next.onboardingSessionId, voiceSessionId: next.voiceSessionId }, {
+              transcript,
+              transcriptReview,
+              handoffError: finalError || null,
+            });
+          } else {
+            actions?.(next.action, next.storeType, { decisionProposals, voiceSessionId: sessionId, handoffError: finalError || null });
+          }
         }
         finalizeRef.current = null;
       }
@@ -382,7 +406,7 @@ export function VoicePage({ data, user, actions, callContext = null }) {
       {callState === 'idle' && <label className="voice-consent"><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} disabled={busy}/><span>{callContext ? 'Save this call transcript to Chief onboarding for review after we hang up.' : 'Save this conversation to Chief onboarding for review after the call.'}</span></label>}
       <div className="voice-controls">
         {callState === 'idle' ? <Button kind="btn-primary" className="voice-main-button" onClick={startSession} disabled={!canStart}>{busy ? 'Connecting…' : callContext ? 'Answer Chief’s call' : 'Start conversation'}</Button> : <Button kind="btn-primary" className="voice-main-button" onClick={() => finishSession(true, { handoff: true })} disabled={busy}>End conversation</Button>}
-        {!callContext && callState === 'idle' && <Button kind="btn-secondary" onClick={() => actions?.('complete-demo-interview', inferDemoStoreType(turnsRef.current))} disabled={busy}>Continue to workspace</Button>}
+        {!callContext && callState === 'idle' && <Button kind="btn-secondary" onClick={() => actions?.('navigate', 'chief')} disabled={busy}>Back to onboarding</Button>}
       </div>
       <p className="voice-status-line">{selected ? `Voice ready · ${selected.config?.appId || 'Sarvam app'}` : ''}{onboarding?.state ? `${selected ? ' · ' : ''}Chief onboarding ${onboarding.state}` : ''}</p>
 
