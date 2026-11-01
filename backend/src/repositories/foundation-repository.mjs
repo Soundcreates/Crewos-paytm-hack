@@ -88,6 +88,7 @@ export function createFoundationRepository({ all, get, run }) {
     insertOnboardingSession: (...p) => run("INSERT INTO onboarding_sessions(id,org_id,graph_thread_id,state,current_profile_version,state_json,created_at,updated_at) VALUES(?,?,?,'collecting',0,'{}',?,?)", ...p),
     findOrganizationProfile: (...p) => get('SELECT * FROM organization_profiles WHERE org_id=? ORDER BY version DESC LIMIT 1', ...p),
     findOnboardingTurn: (...p) => get('SELECT * FROM onboarding_turns WHERE org_id=? AND session_id=? AND client_turn_id=?', ...p),
+    findLatestSarvamOnboardingTurn: (...p) => get("SELECT client_turn_id,response_json,created_at FROM onboarding_turns WHERE org_id=? AND session_id=? AND substr(client_turn_id,1,7)='sarvam_' ORDER BY created_at DESC,id DESC LIMIT 1", ...p),
     insertOnboardingTurn: (...p) => run('INSERT INTO onboarding_turns(id,org_id,session_id,client_turn_id,request_hash,response_json,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(org_id,session_id,client_turn_id) DO NOTHING', ...p),
     insertOrganizationProfile: (...p) => run('INSERT INTO organization_profiles(org_id,version,profile_json,created_at) VALUES(?,?,?,?) ON CONFLICT(org_id,version) DO NOTHING', ...p),
     insertProfileClaim: (...p) => run('INSERT INTO profile_claims(id,org_id,session_id,field_path,value_json,source_turn_id,confirmed,provenance_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)', ...p),

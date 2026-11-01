@@ -23,6 +23,10 @@ export function createOnboardingV2Controller({ repositories, HttpError, requireR
         const result = await service.turn({orgId:org.id,sessionId:turn[1],clientTurnId:body.clientTurnId,expectedProfileVersion:body.expectedProfileVersion,text:body.text||'',documentIds:body.documentIds||[],confirmedClaimIds:body.confirmedClaimIds||[],claims:body.claims,preview:body.preview===true});
         sendJson(response,200,result); return true;
       }
+      const pendingClaims = path.match(/^\/api\/onboarding\/v2\/sessions\/([^/]+)\/pending-claims$/);
+      if (pendingClaims && method === 'GET') {
+        sendJson(response,200,await service.pendingVoiceClaims(org.id,pendingClaims[1])); return true;
+      }
       const blueprint = path.match(/^\/api\/onboarding\/v2\/sessions\/([^/]+)\/blueprint$/);
       if (blueprint && method === 'GET') { sendJson(response,200,await service.proposeBlueprint(org.id,blueprint[1])); return true; }
       const review=path.match(/^\/api\/onboarding\/v2\/sessions\/([^/]+)\/approve$/);

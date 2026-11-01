@@ -45,6 +45,26 @@ export function createOnboardingV2Service({ repository, transaction, newId, time
       const saved = await repository.findOrganizationProfile(orgId);
       return { session, profile:saved ? JSON.parse(saved.profile_json) : blankProfile(orgId) };
     },
+    async pendingVoiceClaims(orgId, sessionId) {
+      const session = await repository.findOnboardingSession(orgId,sessionId);
+      if (!session) throw Object.assign(new Error('Onboarding session is unavailable.'),{status:404});
+      const profileVersion = Number.isInteger(Number(session.current_profile_version))
+        ? Number(session.current_profile_version)
+        : 0;
+      const latestTurn = await repository.findLatestSarvamOnboardingTurn(orgId,sessionId);
+      if (!latestTurn) return { claims:[], profileVersion };
+
+      let response;
+      try { response = JSON.parse(latestTurn.response_json); }
+      catch { return { claims:[], profileVersion }; }
+      if (!Number.isInteger(response?.profileVersion) || response.profileVersion !== profileVersion || !Array.isArray(response?.claims)) {
+        return { claims:[], profileVersion };
+      }
+      const claims = response.claims
+        .filter(claim => claim && claim.confirmed === false)
+        .map(claim => ({...claim, confirmed:false}));
+      return { claims, profileVersion };
+    },
     async turn({ orgId, sessionId, clientTurnId, expectedProfileVersion, text = '', documentIds = [], confirmedClaimIds = [], claims: suppliedClaims, preview = false }) {
       if (typeof clientTurnId !== 'string' || !clientTurnId.trim() || clientTurnId.length > 160) throw Object.assign(new Error('clientTurnId is required.'),{status:400});
       if (!Number.isInteger(expectedProfileVersion) || expectedProfileVersion < 0 || typeof text !== 'string' || text.length>5000 || !Array.isArray(documentIds) || documentIds.length>10 || !Array.isArray(confirmedClaimIds)) throw Object.assign(new Error('Turn version or input is invalid.'),{status:400});
