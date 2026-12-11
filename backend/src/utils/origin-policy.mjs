@@ -11,7 +11,7 @@ const LOCAL_DEVELOPMENT_ORIGINS = new Set([
 ]);
 
 // The current public UI is served by Vercel while its API is reverse-proxied
-// to the backend's ngrok origin. Keep this exact-origin fallback so the
+// to the Render backend. Keep this exact-origin fallback so the
 // hackathon deployment works without another backend setting; deployments
 // with a different UI origin should set APP_ALLOWED_ORIGINS explicitly.
 const DEFAULT_ALLOWED_APP_ORIGINS = new Set([
