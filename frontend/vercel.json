@@ -3,27 +3,15 @@
   "routes": [
     {
       "src": "/api$",
-      "dest": "https://kisha-volcanologic-motherly.ngrok-free.dev/api",
-      "transforms": [
-        {
-          "type": "request.headers",
-          "op": "set",
-          "target": { "key": "ngrok-skip-browser-warning" },
-          "args": "1"
-        }
-      ]
+      "dest": "https://crewos-hackathons-backend.onrender.com/api"
     },
     {
       "src": "/api/(.*)",
-      "dest": "https://kisha-volcanologic-motherly.ngrok-free.dev/api/$1",
-      "transforms": [
-        {
-          "type": "request.headers",
-          "op": "set",
-          "target": { "key": "ngrok-skip-browser-warning" },
-          "args": "1"
-        }
-      ]
+      "dest": "https://crewos-hackathons-backend.onrender.com/api/$1"
+    },
+    {
+      "src": "/oauth/(.*)",
+      "dest": "https://crewos-hackathons-backend.onrender.com/oauth/$1"
     },
     {
       "handle": "filesystem"
